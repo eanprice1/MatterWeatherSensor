@@ -2,6 +2,52 @@
 
 The application targets Linux ARM64 with systemd, Node.js 24.22.0 and npm 11.19.1. Native Windows is not a supported service platform.
 
+## October 28 diagnostic logging validation — local only
+
+The staged logging changes passed **all 40 tests** (including three nested
+category cases) in an isolated Debian Bookworm Linux x86-64 container using
+Node.js 24.22.0, npm 11.19.1 and the unchanged pinned dependencies. Dependencies
+were installed with `npm ci --ignore-scripts --omit=dev --omit=optional`.
+No Pi connection, deployment, service restart or live weather request was used.
+
+New coverage includes allowlisted structured records, secret-bearing exceptions,
+failed logging callbacks, Matter aggregate event observers and cleanup, additive
+status fields, safe startup failure logs, weather outcomes/recovery/pauses,
+publication and storage failures, HTTP success followed by state-save failure,
+partial monitoring results, absent utilities, collector deadlines, child-process
+timeouts and an absolute control deadline against a drip-feeding socket peer.
+Regression tests also cover native journal severity prefixes on application and
+monitor output, plain standalone JSON, a real broken stdout pipe followed by
+successful stderr output, and asynchronous failures of records that were already
+carrying a dropped-event count.
+The original real Matter server/identity/restart test also passed with temporary
+state and port 5559 on the container's `eth0` interface.
+
+The real monitor CLI was additionally run with an absent sensor socket inside
+the container. It emitted a valid partial snapshot, with independent interface,
+address, route, multicast, socket, memory, disk and uptime checks still working.
+No production credentials or pairing-state files were mounted into the container.
+
+A real journald instance was started inside the disposable container. Application
+and monitor output was sent through `systemd-cat` with `JOURNAL_STREAM` set for
+the test. JSON journal exports confirmed info/warning/error priorities 6/4/3,
+prefix removal from `MESSAGE`, and inclusion of application and monitor warnings
+in `journalctl -p warning`. This checks the journal protocol and filtering, not
+Pi deployment or reboot persistence.
+
+Rendered monitor service/timer units passed `systemd-analyze verify` (systemd
+252.39 in the container; the Pi uses 257) using a
+container test account and paths. The household unit copies were compared with
+the public rendered templates. Dependency verification still reported exactly
+nine approved libraries; installer shell syntax and refusal of diagnostics mode
+by the fresh sensor installer were checked. No new runtime dependency is added.
+
+These are local application/template checks, not a booted-systemd test or ARM64
+deployment acceptance. Persistent journal activation, seven-day retention under
+actual load, hardening on the Pi, timer startup after reboot, Google Home
+reconnection and previous-boot journal survival remain pending deployment.
+The local preparation stages changes only; it does not commit or publish them.
+
 ## Completed Linux validation
 
 On October 22, 2026, revision `d72ee7ec1ec29791a3f7815d538725ae43b01902` passed **all 18 tests** on a Raspberry Pi running Debian 13 ARM64 with the pinned runtime and dependencies:

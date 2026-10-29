@@ -44,16 +44,17 @@ export function resolveSelection(user, networkInterface, {
 
 export function parseOptions(args) {
   const values = {};
+  if (args[0] === '--diagnostics') { values.diagnostics = true; args = args.slice(1); }
   const known = new Set(['--user', '--interface', '--output', '--verify-output']);
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index];
     const value = args[index + 1];
     if (!known.has(key) || Object.hasOwn(values, key) || !value || value.startsWith('--')) {
-      throw new Error('Usage: --user EXISTING_USER --interface EXISTING_INTERFACE --output UNIT_PATH --verify-output CHECK_PATH');
+      throw new Error('Usage: [--diagnostics] --user EXISTING_USER --interface EXISTING_INTERFACE --output UNIT_PATH --verify-output CHECK_PATH');
     }
     values[key] = value;
   }
-  if (Object.keys(values).length !== known.size) throw new Error('All service rendering arguments are required');
+  if ([...known].some(key => !Object.hasOwn(values, key))) throw new Error('All service rendering arguments are required');
   return values;
 }
 
@@ -68,13 +69,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const options = parseOptions(process.argv.slice(2));
     const selection = resolveSelection(options['--user'], options['--interface']);
     const project = fileURLToPath(new URL('../', import.meta.url));
-    const template = fs.readFileSync(new URL('../systemd/outdoor-matter-sensor.service', import.meta.url), 'utf8');
+    const templateName = options.diagnostics ? 'outdoor-matter-sensor-diagnostics.service' : 'outdoor-matter-sensor.service';
+    const template = fs.readFileSync(new URL(`../systemd/${templateName}`, import.meta.url), 'utf8');
     const rendered = renderService(template, selection);
     // Before installation /opt does not exist. Check the same unit using the staged executable.
     // WorkingDirectory treats quotes as pathname characters; ExecStart needs quoted arguments.
     const directory = project.replaceAll('\\', '\\\\').replaceAll('%', '%%');
     const verification = rendered.replace(/^WorkingDirectory=.*$/m, `WorkingDirectory=${directory}`)
-      .replace(/^ExecStart=.*$/m, `ExecStart=${systemdArgument(process.execPath)} ${systemdArgument(path.join(project, 'src/sensor.mjs'))}`);
+      .replace(/^ExecStart=.*$/m, `ExecStart=${systemdArgument(process.execPath)} ${systemdArgument(path.join(project,
+        options.diagnostics ? 'scripts/health-snapshot.mjs' : 'src/sensor.mjs'))}`);
     for (const filename of [options['--output'], options['--verify-output']]) {
       if (!path.isAbsolute(filename) || fs.existsSync(filename)) throw new Error('Render targets must be new absolute paths');
     }

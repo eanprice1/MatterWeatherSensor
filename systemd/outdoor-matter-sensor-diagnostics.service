@@ -1,0 +1,25 @@
+[Unit]
+Description=Read-only Matter weather sensor diagnostics
+After=network.target
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=/opt/outdoor-matter-sensor
+ExecStart=/opt/outdoor-matter-sensor/runtime/bin/node /opt/outdoor-matter-sensor/scripts/health-snapshot.mjs
+Environment=OTM_INTERFACE=@NETWORK_INTERFACE@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UMask=0077
+TimeoutStartSec=30
+TimeoutStopSec=2
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=outdoor-matter-sensor-diagnostics

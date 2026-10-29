@@ -287,6 +287,8 @@ If you are logged in as a different account, prefix CLI commands with `sudo -u Y
 
 Status includes mode, published temperature, last attempt/success, provider timestamp, age, stale state, sanitized errors, next attempt and rolling request count. It excludes the key and location. This is a Unix-socket interface, not an HTTP API.
 
+Status also includes aggregate Matter session/subscription diagnostics. The application logs structured weather and Matter events to journald. See [diagnostic logging](docs/LOGGING.md) for event meanings, the optional independent one-minute health monitor and private incident capture. Persistent journal storage is a separate host setting; the installer does not change it.
+
 For deliberate simulated tests only:
 
 ```sh
@@ -380,7 +382,7 @@ Review and remove any separately created project drop-ins when fully unregisteri
 | Installer refuses existing paths | Preserve the deployment; the fresh installer intentionally does not overwrite it |
 | Weather tests fail on Windows | Linux directory syncing is intentional; see validation limitations rather than weakening durable accounting |
 
-Do not erase identity, disable safety checks, expose the control socket or change unrelated host settings to troubleshoot. This sensor reports provider data for coordinates; it is not a physical thermometer at your house. Alerts, local history, manual refresh and additional endpoints are not implemented.
+Do not erase identity, disable safety checks, expose the control socket or change unrelated host settings to troubleshoot. This sensor reports provider data for coordinates; it is not a physical thermometer at your house. Alerts, a historical-reading database, manual refresh and additional endpoints are not implemented. Diagnostic history is available through journald when the host retains it.
 
 ---
 

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { MIN_MATTER, MAX_MATTER, validateMatter, displayTemperature } from './temperature.mjs';
 import { writeJson } from './state.mjs';
+import { emitDiagnostic } from './diagnostics.mjs';
 
 export const INTERVAL = 15 * 60 * 1000;
 export const FRESHNESS = 30 * 60 * 1000;
@@ -119,8 +120,10 @@ function validateState(value) {
 export class WeatherEngine {
   constructor({ directory, simulated, readingPath, config, publish, now = Date.now,
     fetchWeather = fetchCurrent, save = (filename, value) => writeJson(filename, value, true),
-    automatic = true }) {
+    automatic = true, diagnostic = null, monotonic = () => performance.now() }) {
     Object.assign(this, { directory, simulated, readingPath, config, publish, now, fetchWeather, save, automatic });
+    this.diagnostic = diagnostic;
+    this.monotonic = monotonic;
     this.filename = path.join(directory, 'weather-state.json');
     this.queue = Promise.resolve();
     this.inFlight = false;
@@ -135,6 +138,11 @@ export class WeatherEngine {
     this.queue = result.catch(() => {});
     return result;
   }
+  emit(event, fields = {}, severity = 'info') { emitDiagnostic(this.diagnostic, event, fields, severity); }
+  schedule() {
+    return { nextAttemptAt: this.state.nextAttemptAt === null ? null : new Date(this.state.nextAttemptAt).toISOString(),
+      requestsInLast24Hours: this.state.attempts.filter(time => time > this.now() - DAY).length, requestLimit: LIMIT };
+  }
   async init() {
     try { this.state = validateState(JSON.parse(await fs.readFile(this.filename, 'utf8'))); }
     catch (error) {
@@ -143,13 +151,20 @@ export class WeatherEngine {
     }
     // Restart is the explicit recovery path after fixing authentication/configuration.
     if (['authentication_error', 'configuration_error'].includes(this.state.lastError)) {
+      const category = this.state.lastError;
       await this.commit({ ...this.state, nextAttemptAt: null, lastError: null });
+      this.emit('weather.fetching_resumed', { category });
     }
     await this.syncPublished();
   }
   async commit(next) {
     try { await this.save(this.filename, next); }
-    catch { this.storageBlocked = true; throw new Error('Weather state could not be saved; fetching blocked until restart'); }
+    catch {
+      this.storageBlocked = true;
+      this.emit('weather.storage_failed', { category: 'storage_error' }, 'error');
+      this.emit('weather.fetching_paused', { category: 'storage_error' }, 'error');
+      throw new Error('Weather state could not be saved; fetching blocked until restart');
+    }
     this.state = next;
   }
   fresh() {
@@ -161,11 +176,21 @@ export class WeatherEngine {
     return this.state.mode === 'simulated' ? this.simulated.matterValue : this.fresh() ? this.state.sample.matterValue : null;
   }
   async syncPublished() {
+    const stale = this.state.mode === 'weather' && !this.fresh();
+    if (this.lastStale !== stale) {
+      this.lastStale = stale;
+      this.emit('weather.freshness_changed', { stale }, stale ? 'warn' : 'info');
+    }
     const value = this.selectedValue();
     if (value !== this.publishedValue) {
-      await this.publish(value);
+      try { await this.publish(value); }
+      catch (error) {
+        this.emit('weather.publication_failed', { category: 'publication_error' }, 'error');
+        throw error;
+      }
       this.publishedValue = value;
       this.publishedAt = this.now();
+      this.emit('weather.publication_succeeded', { unavailable: value === null, mode: this.state.mode });
     }
   }
   status() {
@@ -188,6 +213,7 @@ export class WeatherEngine {
     return this.enqueue(async () => {
       if (mode === 'weather' && !this.config) throw new Error('Weather configuration is not installed');
       await this.commit({ ...this.state, mode });
+      this.emit('weather.mode_changed', { mode });
       await this.syncPublished();
       this.arm();
       return this.status();
@@ -213,7 +239,7 @@ export class WeatherEngine {
       if (this.fresh()) delay = Math.min(delay, Math.max(1, Math.min(this.state.sample.providerAt, this.state.sample.fetchedAt) + FRESHNESS - this.now()));
     }
     this.timer = setTimeout(() => {
-      void this.tick().catch(() => { this.storageBlocked = true; this.arm(); });
+      void this.tick().catch(() => { this.blockFetching(); this.arm(); });
     }, delay);
   }
   start() { this.arm(); }
@@ -225,7 +251,7 @@ export class WeatherEngine {
           (this.state.nextAttemptAt === null || this.state.nextAttemptAt <= this.now())) {
         this.inFlight = true;
         this.abort = new AbortController();
-        this.fetchTask = this.attempt(this.abort.signal).catch(() => { this.storageBlocked = true; }).finally(() => {
+        this.fetchTask = this.attempt(this.abort.signal).catch(() => { this.blockFetching(); }).finally(() => {
           this.inFlight = false;
           this.arm();
         });
@@ -233,18 +259,24 @@ export class WeatherEngine {
       this.arm();
     });
   }
+  blockFetching() {
+    if (!this.storageBlocked) this.emit('weather.fetching_paused', { category: 'publication_error', ...this.schedule() }, 'error');
+    this.storageBlocked = true;
+  }
   async attempt(signal) {
     const proceed = await this.enqueue(async () => {
       if (this.stopped || this.state.mode !== 'weather') return false;
       if (!this.config) {
         await this.commit({ ...this.state, lastError: 'configuration_error', nextAttemptAt: null });
         this.paused = true;
+        this.emit('weather.fetching_paused', { category: 'configuration_error', ...this.schedule() }, 'error');
         return false;
       }
       const now = this.now();
       const attempts = this.state.attempts.filter(time => time > now - DAY);
       if (attempts.length >= LIMIT) {
         await this.commit({ ...this.state, attempts, lastError: 'daily_limit', nextAttemptAt: Math.min(...attempts) + DAY });
+        this.emit('weather.fetching_paused', { category: 'daily_limit', ...this.schedule() }, 'warn');
         return false;
       }
       // Persist both the reservation and crash-recovery delay before any network activity.
@@ -252,23 +284,45 @@ export class WeatherEngine {
       return true;
     });
     if (!proceed || signal.aborted) return;
+    const started = this.monotonic();
+    this.emit('weather.request_started', this.schedule());
     let sample;
     let failure;
     try { sample = await this.fetchWeather(this.config, signal); }
     catch (error) { failure = error instanceof WeatherError ? error : new WeatherError('network_error'); }
-    await this.enqueue(async () => {
-      if (this.stopped || signal.aborted) return;
-      if (!failure) {
-        await this.commit({ ...this.state, sample, failures: 0, lastError: null, nextAttemptAt: this.now() + INTERVAL });
-      } else {
-        const failures = this.state.failures + 1;
-        this.paused = ['configuration_error', 'authentication_error'].includes(failure.category);
-        await this.commit({ ...this.state, failures, lastError: failure.category,
-          nextAttemptAt: this.paused ? null : failure.category === 'rate_limited' ? failure.retryAt :
-            this.now() + (failures === 1 ? 60000 : failures === 2 ? 300000 : INTERVAL) });
-      }
-      await this.syncPublished();
-    });
+    let recorded = false;
+    try {
+      await this.enqueue(async () => {
+        if (this.stopped || signal.aborted) {
+          this.emit('weather.request_finished', { outcome: 'aborted', durationMs: Math.max(0, this.monotonic() - started), ...this.schedule() });
+          recorded = true;
+          return;
+        }
+        if (!failure) {
+          const recovered = this.state.failures > 0 || this.state.lastError !== null;
+          await this.commit({ ...this.state, sample, failures: 0, lastError: null, nextAttemptAt: this.now() + INTERVAL });
+          this.emit('weather.request_finished', { outcome: 'success', durationMs: Math.max(0, this.monotonic() - started),
+            failures: 0, recovered, statePersisted: true, ...this.schedule() });
+          recorded = true;
+        } else {
+          const failures = this.state.failures + 1;
+          this.paused = ['configuration_error', 'authentication_error'].includes(failure.category);
+          await this.commit({ ...this.state, failures, lastError: failure.category,
+            nextAttemptAt: this.paused ? null : failure.category === 'rate_limited' ? failure.retryAt :
+              this.now() + (failures === 1 ? 60000 : failures === 2 ? 300000 : INTERVAL) });
+          this.emit('weather.request_finished', { outcome: 'failure', category: failure.category,
+            durationMs: Math.max(0, this.monotonic() - started), failures, statePersisted: true, ...this.schedule() }, 'warn');
+          recorded = true;
+          if (this.paused) this.emit('weather.fetching_paused', { category: failure.category, ...this.schedule() }, 'error');
+        }
+        await this.syncPublished();
+      });
+    } finally {
+      // HTTP completed even if saving its result failed. Keep that distinction in the trail.
+      if (!recorded) this.emit('weather.request_finished', { outcome: failure ? 'failure' : 'success',
+        ...(failure ? { category: failure.category } : {}), durationMs: Math.max(0, this.monotonic() - started),
+        statePersisted: false, ...this.schedule() }, 'error');
+    }
   }
   async close() {
     this.stopped = true;

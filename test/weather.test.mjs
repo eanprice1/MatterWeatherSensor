@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WeatherEngine, WeatherError, parseCurrent, fetchCurrent, INTERVAL, FRESHNESS, DAY, LIMIT } from '../src/weather.mjs';
+import { createLogger } from '../src/diagnostics.mjs';
 
 // Synthetic location at 0,0; never use a deployment's real location in fixtures.
 const config = { latitude: 0, longitude: 0 };
@@ -17,16 +18,18 @@ async function fixture(t, options = {}) {
   let clock = epoch;
   let calls = 0;
   const readings = [];
+  const events = [];
   const readingPath = path.join(directory, 'reading.json');
   const simulated = { matterValue: 2222, updatedAt: new Date(epoch).toISOString() };
   await fs.writeFile(readingPath, JSON.stringify(simulated));
   const settings = { directory, readingPath, simulated, config, now: () => clock, automatic: false,
+    diagnostic: createLogger({ sink: line => events.push(JSON.parse(line)), now: () => clock }),
     publish: async value => { readings.push(value); },
     fetchWeather: async () => { calls++; return parseCurrent(body(25, clock), config, clock); }, ...options };
   const engine = new WeatherEngine(settings);
   await engine.init();
   t.after(() => engine.close());
-  return { directory, engine, settings, readings, get calls() { return calls; },
+  return { directory, engine, settings, readings, events, get calls() { return calls; },
     get clock() { return clock; }, advance: amount => { clock += amount; },
     async tick() { await engine.tick(); await engine.fetchTask; } };
 }
@@ -42,6 +45,71 @@ test('current response validates temperature, location, structure, and freshness
     { ...body(), data: [{ temp: 20, dt: '123' }] }]) {
     assert.throws(() => parseCurrent(bad, config, epoch), /invalid_response/);
   }
+});
+
+test('diagnostics record request outcomes, retry, stale/recovery, and mode changes without extra requests', async t => {
+  let failure = null;
+  const f = await fixture(t, { fetchWeather: async () => {
+    if (failure) throw new WeatherError(failure);
+    return parseCurrent(body(20, f.clock), config, f.clock);
+  } });
+  await f.engine.setMode('weather');
+  await f.tick();
+  failure = 'timeout';
+  f.advance(INTERVAL);
+  await f.tick();
+  const failed = f.events.find(event => event.event === 'weather.request_finished' && event.outcome === 'failure');
+  assert.equal(failed.category, 'timeout');
+  assert.equal(Date.parse(failed.nextAttemptAt), f.clock + 60000);
+  f.advance(FRESHNESS);
+  await f.engine.syncPublished();
+  assert.equal(f.engine.status().matterValue, null);
+  failure = null;
+  await f.tick();
+  const successes = f.events.filter(event => event.event === 'weather.request_finished' && event.outcome === 'success');
+  assert.equal(successes.length, 2);
+  assert.equal(successes[1].recovered, true);
+  assert.ok(f.events.some(event => event.event === 'weather.freshness_changed' && event.stale));
+  assert.ok(f.events.some(event => event.event === 'weather.mode_changed' && event.mode === 'weather'));
+  assert.equal(f.events.filter(event => event.event === 'weather.request_started').length, 3);
+  assert.equal(f.engine.status().requestsInLast24Hours, 3);
+});
+
+test('authentication/configuration/rate-limit outcomes contain categories and safe schedules', async t => {
+  for (const category of ['authentication_error', 'configuration_error', 'rate_limited']) {
+    await t.test(category, async t => {
+      const f = await fixture(t, { fetchWeather: async () => { throw new WeatherError(category, epoch + 7200000); } });
+      await f.engine.setMode('weather');
+      await f.tick();
+      const event = f.events.find(event => event.event === 'weather.request_finished');
+      assert.equal(event.category, category);
+      assert.equal(event.outcome, 'failure');
+      if (category === 'rate_limited') assert.equal(Date.parse(event.nextAttemptAt), epoch + 7200000);
+      else {
+        assert.equal(event.nextAttemptAt, null);
+        assert.ok(f.events.some(event => event.event === 'weather.fetching_paused'));
+      }
+      assert.equal(f.engine.status().requestsInLast24Hours, 1);
+    });
+  }
+});
+
+test('storage/publication errors and a broken diagnostic callback do not leak exceptions or change engine behavior', async t => {
+  const f = await fixture(t);
+  await f.engine.setMode('weather');
+  f.engine.publish = async () => { throw new Error('https://private/?appid=secret MT:private'); };
+  await f.tick(); // Existing behavior blocks fetching after an asynchronous publication failure.
+  assert.equal(f.engine.status().fetchingPaused, true);
+  assert.ok(f.events.some(event => event.event === 'weather.publication_failed'));
+  f.engine.save = async () => { throw new Error('private credential'); };
+  await assert.rejects(f.engine.commit(f.engine.state));
+  assert.ok(f.events.some(event => event.event === 'weather.storage_failed'));
+  assert.doesNotMatch(JSON.stringify(f.events), /private|secret|appid|MT:/);
+  const healthy = await fixture(t, { diagnostic: () => { throw new Error('logger broken'); } });
+  await healthy.engine.setMode('weather');
+  await healthy.tick();
+  assert.equal(healthy.engine.status().matterValue, 2500);
+  assert.equal(healthy.calls, 1);
 });
 
 test('weather schedule, mode isolation, and restart do not leak simulated data or add requests', async t => {
@@ -135,6 +203,7 @@ test('429 backoff and quota survive restarts; rolling quota eventually opens', a
   await f.engine.commit({ ...f.engine.state, attempts: Array(LIMIT).fill(f.clock), nextAttemptAt: f.clock });
   await f.tick();
   assert.equal(f.engine.status().lastError, 'daily_limit');
+  assert.ok(f.events.some(event => event.event === 'weather.fetching_paused' && event.category === 'daily_limit'));
   assert.equal(Date.parse(f.engine.status().nextAttemptAt), f.clock + DAY);
   const quotaRestart = new WeatherEngine(f.settings);
   await quotaRestart.init();
@@ -194,6 +263,22 @@ test('slow HTTP does not block mode changes or overlap, and shutdown aborts it',
   assert.equal(requests, 1);
   assert.equal(f.engine.status().matterValue, 1234);
   await f.engine.close();
+  assert.ok(f.events.some(event => event.event === 'weather.request_finished' && event.outcome === 'aborted'));
+});
+
+test('HTTP outcomes are retained when saving the result fails', async t => {
+  const f = await fixture(t, { fetchWeather: async () => {
+    f.engine.save = async () => { throw new Error('secret filesystem error'); };
+    return parseCurrent(body(20, f.clock), config, f.clock);
+  } });
+  await f.engine.setMode('weather');
+  await f.tick();
+  const event = f.events.find(event => event.event === 'weather.request_finished');
+  assert.equal(event.outcome, 'success');
+  assert.equal(event.statePersisted, false);
+  assert.ok(f.events.some(event => event.event === 'weather.storage_failed'));
+  assert.equal(f.engine.status().fetchingPaused, true);
+  assert.doesNotMatch(JSON.stringify(f.events), /secret filesystem/);
 });
 
 test('old cache starts unavailable and corrupted state is never silently reset', async t => {

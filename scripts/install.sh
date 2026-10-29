@@ -1,6 +1,9 @@
 #!/bin/sh
 # Fresh installations only. Uses an existing account; never creates users or changes networking.
 set -eu
+for option in "$@"; do
+  [ "$option" != --diagnostics ] || { echo 'The fresh sensor installer does not install diagnostics; use the logging runbook.' >&2; exit 1; }
+done
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 [ "$(uname -s)" = Linux ] || { echo 'Linux with systemd is required.' >&2; exit 1; }

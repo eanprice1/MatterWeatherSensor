@@ -47,6 +47,11 @@ test('real Matter server updates, validates, protects credentials, and preserves
     assert.equal(initial.matterValue, 2000);
     assert.equal(initial.online, true);
     assert.equal(initial.commissioned, false);
+    assert.equal(initial.diagnostics.sessionCount, 0);
+    assert.equal(initial.diagnostics.subscriptionCount, 0);
+    assert.equal(typeof initial.diagnostics.processUptimeSeconds, 'number');
+    assert.equal(typeof initial.diagnostics.lastLifecycleEventAt, 'string');
+    assert.equal(initial.diagnostics.lastSessionEventAt, null);
     const socketMode = (await fs.stat(socketPath)).mode & 0o777;
     assert.equal(socketMode, 0o600);
     const pair = await request(socketPath, { op: 'pairing' });
@@ -92,4 +97,19 @@ test('corrupt project state stops startup instead of silently replacing it', asy
     await assert.rejects(loadState(temporary));
     assert.match(await fs.readFile(path.join(temporary, 'reading.json'), 'utf8'), /-32768/);
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
+});
+
+test('startup failures report only a category and stage, never credential-bearing input', { timeout: 15000 }, async () => {
+  const secret = 'MT:private appid=secret passcode=12345678901';
+  const child = spawn(process.execPath, [path.join(project, 'src/sensor.mjs')], {
+    env: { ...process.env, OTM_DEVICE_NAME: secret }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.on('data', data => { output += data; });
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 1);
+  assert.doesNotMatch(output, /private|secret|12345678901|appid|MT:/);
+  const events = output.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(events.some(event => event.event === 'service.startup_failed' && event.stage === 'configuration'));
 });

@@ -41,8 +41,23 @@ test('service rendering keeps existing account/group and hardening without accep
 test('installer options require explicit selections and reject unknown or duplicate arguments', () => {
   const good = ['--user', 'exampleuser', '--interface', 'eth0', '--output', '/tmp/example.service', '--verify-output', '/tmp/check.service'];
   assert.equal(parseOptions(good)['--user'], 'exampleuser');
+  assert.equal(parseOptions(['--diagnostics', ...good]).diagnostics, true);
   for (const bad of [[], good.slice(2), [...good, '--user', 'another'], [...good, '--unknown', 'value'], ['--user']]) {
     assert.throws(() => parseOptions(bad));
   }
+});
+
+test('diagnostic unit rendering keeps the monitor independent, bounded and unprivileged', () => {
+  const template = fs.readFileSync(new URL('../systemd/outdoor-matter-sensor-diagnostics.service', import.meta.url), 'utf8');
+  const unit = renderService(template, { user: 'exampleuser', group: 'examplegroup', networkInterface: 'eth0' });
+  assert.match(unit, /^User=exampleuser$/m);
+  assert.match(unit, /^ProtectSystem=strict$/m);
+  assert.match(unit, /^NoNewPrivileges=yes$/m);
+  assert.match(unit, /^TimeoutStartSec=30$/m);
+  assert.doesNotMatch(unit, /LoadCredential|RuntimeDirectory=|StateDirectory=|Requires=|Wants=|PartOf=|BindsTo=/);
+  const timer = fs.readFileSync(new URL('../systemd/outdoor-matter-sensor-diagnostics.timer', import.meta.url), 'utf8');
+  assert.match(timer, /^OnBootSec=60s$/m);
+  assert.match(timer, /^OnUnitActiveSec=60s$/m);
+  assert.doesNotMatch(timer, /Requires=|PartOf=|BindsTo=|OnCalendar=/);
 });
 

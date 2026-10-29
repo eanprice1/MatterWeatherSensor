@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample Matter weather sensor health once per minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=outdoor-matter-sensor-diagnostics.service
+
+[Install]
+WantedBy=timers.target

@@ -5,20 +5,22 @@ import { TemperatureSensorDevice } from '@matter/main/devices/temperature-sensor
 import { DeviceTypeId, VendorId } from '@matter/main/types';
 import os from 'node:os';
 import path from 'node:path';
+import fs from 'node:fs';
 import { loadState } from './state.mjs';
 import { fahrenheitToMatter, MIN_MATTER, MAX_MATTER } from './temperature.mjs';
 import { WeatherEngine, loadConfiguration } from './weather.mjs';
 import { defaultSocket, serve } from './rpc.mjs';
 import { deviceConfiguration, hexadecimalId } from './configuration.mjs';
+import { createLogger, observeMatter } from './diagnostics.mjs';
 
 process.umask(0o077);
 const stateDirectory = process.env.OTM_STATE_DIR ?? '/var/lib/outdoor-matter-sensor';
 const socketPath = process.env.OTM_SOCKET_PATH ?? defaultSocket;
 const networkInterface = process.env.OTM_INTERFACE ?? 'wlan0';
 const matterPort = Number(process.env.OTM_PORT ?? 5540);
-const device = deviceConfiguration();
-if (!Number.isInteger(matterPort) || matterPort < 1024 || matterPort > 65535) throw new Error('Invalid Matter port');
-if (!path.isAbsolute(stateDirectory) || !path.isAbsolute(socketPath)) throw new Error('State and socket paths must be absolute');
+const log = createLogger();
+let device;
+let startupStage = 'configuration';
 
 // The SDK normally prints onboarding credentials at NOTICE level. They are available only through sensorctl pairing.
 Logger.level = 'warn';
@@ -29,31 +31,45 @@ let node;
 let weather;
 let stopControl;
 let closing = false;
+let matterDiagnostics;
 
 async function shutdown(code) {
   if (closing) return;
   closing = true;
+  log('service.stopping');
   const deadline = setTimeout(() => process.exit(1), 12000);
   deadline.unref();
   try {
     await stopControl?.();
     await weather?.close();
     await node?.close();
-    console.log('Sensor stopped; persistent state preserved.');
+    log('service.stopped');
   } catch {
-    console.error('Sensor shutdown failed; persistent state preserved.');
+    log('service.shutdown_failed', {}, 'error');
     code = 1;
+  } finally {
+    matterDiagnostics?.close();
   }
   process.exitCode = code;
 }
 
 async function main() {
+  device = deviceConfiguration();
+  if (!Number.isInteger(matterPort) || matterPort < 1024 || matterPort > 65535) throw new Error('Invalid Matter port');
+  if (!path.isAbsolute(stateDirectory) || !path.isAbsolute(socketPath)) throw new Error('State and socket paths must be absolute');
+  const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  log('service.starting', { version, runtime: process.version, interface: networkInterface });
+  startupStage = 'interface';
   if (!(os.networkInterfaces()[networkInterface]?.length)) throw new Error('Configured interface is not ready');
+  startupStage = 'state';
   const stored = await loadState(stateDirectory);
   let sensor;
   let initialValue;
+  startupStage = 'weather';
   const config = await loadConfiguration(process.env.OTM_CONFIG_PATH ?? '/etc/outdoor-matter-sensor/weather.json').catch(() => null);
+  if (!config) log('weather.configuration_unavailable', {}, 'warn');
   weather = new WeatherEngine({ directory: stateDirectory, simulated: stored.reading, readingPath: stored.readingPath, config,
+    diagnostic: log,
     publish: async value => {
       if (sensor) await sensor.set({ temperatureMeasurement: { measuredValue: value } });
       else initialValue = value;
@@ -62,6 +78,7 @@ async function main() {
   const env = Environment.default;
   env.vars.set('storage.path', path.join(stateDirectory, 'matter'));
   env.vars.set('mdns.networkInterface', networkInterface);
+  startupStage = 'matter_create';
   node = await ServerNode.create({
     id: 'outdoor-temperature-test',
     network: { port: matterPort, ble: false, discoveryCapabilities: { onIpNetwork: true, ble: false } },
@@ -74,12 +91,15 @@ async function main() {
       hardwareVersion: 1, hardwareVersionString: 'Pi4', softwareVersion: 2, softwareVersionString: '0.2.0',
     },
   });
+  matterDiagnostics = observeMatter(node, log);
   sensor = new Endpoint(TemperatureSensorDevice, {
     id: 'outdoor-temperature',
     temperatureMeasurement: { measuredValue: initialValue, minMeasuredValue: MIN_MATTER, maxMeasuredValue: MAX_MATTER },
   });
   await node.add(sensor);
+  startupStage = 'matter_start';
   await node.start();
+  startupStage = 'control';
   stopControl = await serve(socketPath, async message => {
     if (closing) throw new Error('Sensor is stopping');
     if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Expected a control command');
@@ -88,6 +108,7 @@ async function main() {
       online: node.lifecycle.isOnline, commissioned: node.lifecycle.isCommissioned,
       vendorId: hexadecimalId(device.vendorId), productId: hexadecimalId(device.productId), interface: networkInterface, port: matterPort,
       endpoint: sensor.number,
+      diagnostics: matterDiagnostics.status(),
     };
     if (message.op === 'mode') return weather.setMode(message.value);
     if (message.op === 'pairing') {
@@ -98,30 +119,23 @@ async function main() {
     if (message.op !== 'set-f' && message.op !== 'unavailable') throw new Error('Unknown control command');
     const value = message.op === 'unavailable' ? null : fahrenheitToMatter(message.value);
     const result = await weather.setSimulated(value);
-    console.log(value === null ? 'Simulated temperature marked unavailable.' : `Simulated temperature updated: ${value / 100} C.`);
     return result;
   });
   weather.start();
-  console.log('Matter temperature sensor online; local control ready.');
+  log('service.ready');
 }
 
 process.on('SIGTERM', () => { void shutdown(0); });
 process.on('SIGINT', () => { void shutdown(0); });
-main().catch(async error => {
-  // SDK exceptions can include onboarding data. Report a category, not raw credential-bearing objects.
-  console.error('Sensor startup failed. Check project paths, stored data, interface availability, and port 5540.');
-  const seen = new Set();
-  function report(failure) {
-    if (!failure || seen.has(failure)) return;
-    seen.add(failure);
-    if (typeof failure.message === 'string') console.error(failure.message
-      .replace(/MT:[^\s]+/g, '[redacted QR]')
-      .replace(/(passcode\s*[:=]?\s*)\S+/gi, '$1[redacted]')
-      .replace(/\b\d{8,}\b/g, '[redacted number]')
-      .replace(/\b[a-fA-F0-9]{32,}\b/g, '[redacted hex]'));
-    if (failure.errors && typeof failure.errors[Symbol.iterator] === 'function') for (const cause of failure.errors) report(cause);
-    report(failure.cause);
-  }
-  report(error);
+// Runtime failures also avoid Node's default dump of credential-bearing exceptions.
+function runtimeFailure() {
+  log('service.runtime_failed', {}, 'error');
+  void shutdown(1);
+}
+process.on('uncaughtException', runtimeFailure);
+process.on('unhandledRejection', runtimeFailure);
+
+main().catch(async () => {
+  log('service.startup_failed', { stage: startupStage }, 'error');
   await shutdown(1);
 });

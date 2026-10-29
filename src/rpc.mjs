@@ -4,11 +4,13 @@ import path from 'node:path';
 
 export const defaultSocket = '/run/outdoor-matter-sensor/control.sock';
 
-export function request(socketPath, message) {
+export function request(socketPath, message, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
     let buffer = '';
     const socket = net.createConnection(socketPath);
-    socket.setTimeout(5000, () => socket.destroy(new Error('Control request timed out')));
+    // An absolute deadline also bounds a peer that sends bytes without a complete response.
+    const deadline = setTimeout(() => socket.destroy(Object.assign(new Error('Control request timed out'), { code: 'ETIMEDOUT' })), timeoutMs);
+    socket.once('close', () => clearTimeout(deadline));
     socket.on('error', reject);
     socket.on('connect', () => socket.write(`${JSON.stringify(message)}\n`));
     socket.on('data', chunk => {
