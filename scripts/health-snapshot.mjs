@@ -123,8 +123,14 @@ export async function collectSnapshot({ networkInterface = process.env.OTM_INTER
     disk: async () => { const s = await statfs('/'); return { availableBytes: s.bavail * s.bsize, totalBytes: s.blocks * s.bsize }; },
     uptime: async () => ({ seconds: number((await read('/proc/uptime')).split(' ')[0]) }),
     clock: async () => {
-      const text = await run('timedatectl', ['show', '--property=NTPSynchronized,NTP,Timezone']);
-      return pick(Object.fromEntries(text.trim().split('\n').map(line => line.split('='))), ['NTPSynchronized', 'NTP', 'Timezone']);
+      const properties = ['NTPSynchronized', 'NTP', 'Timezone'];
+      const text = await run('timedatectl', ['show', ...properties.map(property => `--property=${property}`)]);
+      const clock = pick(Object.fromEntries(text.trim().split('\n').map(line => line.split('='))), properties);
+      if (!['yes', 'no'].includes(clock.NTPSynchronized) || !['yes', 'no'].includes(clock.NTP) ||
+          typeof clock.Timezone !== 'string' || !clock.Timezone.trim()) {
+        throw new Error('Incomplete or invalid clock status');
+      }
+      return clock;
     },
   };
   let timer;

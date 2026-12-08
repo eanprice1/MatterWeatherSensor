@@ -70,7 +70,10 @@ are private runtime diagnostics. SSIDs, BSSIDs and raw command output are omitte
 
 Each check has `status: ok` with selected `data`, or an explicit `unavailable`,
 `permission_denied`, `timeout`, or `error`. A missing tool affects its checks
-only. Sensor control has an absolute five-second deadline; utilities have
+only. The clock check requires NTP-enabled status, synchronization status and a
+nonempty timezone; empty or incomplete output is an error. `status: ok` means
+the observation was collected, so inspect `NTPSynchronized` itself to determine
+whether the clock is synchronized. Sensor control has an absolute five-second deadline; utilities have
 two-second timeouts. Collection returns partial results after 25 seconds, and
 systemd bounds the oneshot service to 30 seconds. Timer-triggered runs do not
 overlap. Socket/group presence does not verify multicast delivery or identify

@@ -2,9 +2,30 @@
 
 The application targets Linux ARM64 with systemd, Node.js 24.22.0 and npm 11.19.1. Native Windows is not a supported service platform.
 
+## October 28 clock collector correction — staged follow-up
+
+The clock check used a comma-separated `timedatectl --property` value, which
+selected no fields on the deployed system while exiting successfully. The fix
+requests each property separately and requires `NTPSynchronized` and `NTP` to be
+`yes`/`no`, plus a nonempty `Timezone`. Empty, partial or invalid output now yields
+`checks.clock.status=error` and a warning snapshot, without copying raw output.
+Disabled NTP or an unsynchronized clock remains a valid reported observation.
+
+All **43 tests** passed in the isolated Linux x86-64 container with Node.js
+24.22.0 and the unchanged nine pinned runtime libraries. The clock fixture now
+models actual property selection so the former comma-separated query cannot
+silently pass. Regression cases cover complete data, empty/partial/malformed
+output, and disabled/unsynchronized values while other checks continue working.
+
+A read-only preview of the corrected collector was also run on the Pi through
+SSH stdin, using its existing runtime/modules. It returned all three clock
+fields and healthy results for the other fifteen checks. No installed file,
+configuration, timer or service was changed. Publication and a Git pull remain
+required before scheduled snapshots use this correction.
+
 ## October 28 diagnostic logging validation — local only
 
-The staged logging changes passed **all 40 tests** (including three nested
+The initial logging implementation passed **all 40 tests** (including three nested
 category cases) in an isolated Debian Bookworm Linux x86-64 container using
 Node.js 24.22.0, npm 11.19.1 and the unchanged pinned dependencies. Dependencies
 were installed with `npm ci --ignore-scripts --omit=dev --omit=optional`.

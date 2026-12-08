@@ -53,7 +53,14 @@ function fixture(overrides = {}) {
       }
       if (command === 'ss') return 'UNCONN 0 0 [::]:5559 [::]:*\nUNCONN 0 0 0.0.0.0:5353 0.0.0.0:*\n';
       if (command === 'vcgencmd') return 'throttled=0x0\n';
-      if (command === 'timedatectl') return 'NTPSynchronized=yes\nNTP=yes\nTimezone=Etc/UTC\n';
+      if (command === 'timedatectl') {
+        const values = { NTPSynchronized: 'yes', NTP: 'yes', Timezone: 'Etc/UTC' };
+        // timedatectl treats each --property value as a single property name;
+        // the former comma-separated name selected nothing and exited successfully.
+        return args.filter(arg => arg.startsWith('--property='))
+          .map(arg => arg.slice('--property='.length)).filter(key => Object.hasOwn(values, key))
+          .map(key => `${key}=${values[key]}\n`).join('');
+      }
       throw new Error('Unexpected command');
     },
     read: async filename => filename.includes('thermal') ? '37000\n' : filename === '/proc/uptime' ? '1234.5 4000\n' :
@@ -76,6 +83,40 @@ test('snapshot selects useful network/system/sensor fields and never copies raw 
   const selected = selectSensorStatus({ mode: 'weather', apiKey: 'private', lastError: 'appid=private', lastAttemptAt: 'MT:private',
     diagnostics: { sessionCount: 2, lastSessionEventAt: 'private', fabric: 'private' } });
   assert.deepEqual(selected, { mode: 'weather', diagnostics: { sessionCount: 2 } });
+});
+
+test('clock query selects each property separately and records the complete result', async () => {
+  const snapshot = await collectSnapshot(fixture());
+  assert.deepEqual(snapshot.checks.clock, { status: 'ok', data: {
+    NTPSynchronized: 'yes', NTP: 'yes', Timezone: 'Etc/UTC',
+  } });
+});
+
+test('empty, partial or invalid clock output is an error while other checks remain available', async () => {
+  const settings = fixture();
+  for (const output of ['', 'NTPSynchronized=yes\nNTP=yes\n', 'Timezone=Etc/UTC\n',
+    'NTPSynchronized=private-invalid-value\nNTP=yes\nTimezone=Etc/UTC\n',
+    'NTPSynchronized=yes\nNTP=private-invalid-value\nTimezone=Etc/UTC\n',
+    'NTPSynchronized=yes\nNTP=yes\nTimezone=  \n']) {
+    const snapshot = await collectSnapshot({ ...settings,
+      run: (command, args) => command === 'timedatectl' ? Promise.resolve(output) : settings.run(command, args),
+    });
+    assert.deepEqual(snapshot.checks.clock, { status: 'error' });
+    assert.equal(snapshot.severity, 'warn');
+    assert.equal(snapshot.checks.sensor.status, 'ok');
+    assert.equal(snapshot.checks.memory.status, 'ok');
+    assert.doesNotMatch(JSON.stringify(snapshot), /private-invalid-value/);
+  }
+});
+
+test('disabled NTP and an unsynchronized clock are recorded as valid observations', async () => {
+  const settings = fixture();
+  const snapshot = await collectSnapshot({ ...settings,
+    run: (command, args) => command === 'timedatectl' ? Promise.resolve('NTPSynchronized=no\nNTP=no\nTimezone=Etc/UTC\n') : settings.run(command, args),
+  });
+  assert.deepEqual(snapshot.checks.clock, { status: 'ok', data: {
+    NTPSynchronized: 'no', NTP: 'no', Timezone: 'Etc/UTC',
+  } });
 });
 
 test('partial failures, absent tools and stalled sensor do not prevent independent health checks', async () => {
